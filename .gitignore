@@ -81,3 +81,12 @@ amphix_core/docs/
 
 # Keep the Sphinx Makefile (excluded by the CMake "Makefile" rule above)
 !docs/Makefile
+
+# Python and ROS 2 workspace output
+__pycache__/
+*.py[cod]
+
+# physical_proxy.obj is a tiny model resource that each package ships with
+# itself, so no package has to reach into another package's share directory.
+!asr_sdm_ws/src/*/data/physical_proxy.obj
+!asr_sdm_ws/src/*/data/*/physical_proxy.obj
