@@ -49,3 +49,35 @@ All six top-level scenes load and run in `amphix_simulator`. The `*_nogpu` simul
 ```bash
 ros2 launch amphix_scenarios scenario.launch.py scenario:=asr_sdm_test.scn
 ```
+
+### Joints
+
+Segments are numbered 0–3 from head to tail; segment 0 is fixed to `base_link`, head facing +X. Each segment has a body and two screw rotors (`continuous` joints about the segment's local z axis). Between consecutive segments sits a joint group A → Cross → B: A is fixed to the front segment, A→Cross and Cross→B are two servo-driven `revolute` joints with orthogonal axes (a universal joint), and B is fixed to the rear segment.
+
+`/asr_sdm/joint_states` is a `sensor_msgs/JointState` with all 14 joints. For each one, `position` is the joint angle (rad; accumulated angle for rotors), `velocity` the measured angular velocity (rad/s, not the setpoint) and `effort` the motor torque (N·m). The arrays follow the actuator order in the generated `asr_sdm.scn`:
+
+| Index | Joint (after the `asr_sdm/` prefix) | Meaning | Control |
+|---|---|---|---|
+| 0 | `joint_joint_unit_a__joint_unit_cross__0` | Segment 0–1, servo 1 (A→Cross) | position |
+| 1 | `joint_joint_unit_cross__joint_unit_b__0` | Segment 0–1, servo 2 (Cross→B) | position |
+| 2 | `joint_joint_unit_a__joint_unit_cross__1` | Segment 1–2, servo 1 | position |
+| 3 | `joint_joint_unit_cross__joint_unit_b__1` | Segment 1–2, servo 2 | position |
+| 4 | `joint_joint_unit_a__joint_unit_cross__2` | Segment 2–3, servo 1 | position |
+| 5 | `joint_joint_unit_cross__joint_unit_b__2` | Segment 2–3, servo 2 | position |
+| 6 | `joint_screwdrive_segment_0__screw_rotor_left_0__0` | Segment 0 (head), left rotor | velocity |
+| 7 | `joint_screwdrive_segment_0__screw_rotor_right_0__0` | Segment 0 (head), right rotor | velocity |
+| 8 | `joint_screwdrive_segment_0__screw_rotor_left_0__1` | Segment 1, left rotor | velocity |
+| 9 | `joint_screwdrive_segment_0__screw_rotor_right_0__1` | Segment 1, right rotor | velocity |
+| 10 | `joint_screwdrive_segment_0__screw_rotor_left_0__2` | Segment 2, left rotor | velocity |
+| 11 | `joint_screwdrive_segment_0__screw_rotor_right_0__2` | Segment 2, right rotor | velocity |
+| 12 | `joint_screwdrive_segment_0__screw_rotor_left_0__3` | Segment 3 (tail), left rotor | velocity |
+| 13 | `joint_screwdrive_segment_0__screw_rotor_right_0__3` | Segment 3 (tail), right rotor | velocity |
+
+The trailing `__N` is the segment (or joint group) index; the `segment_0`/`_0` in the middle of the names is left over from the CAD naming and is the same for every segment.
+
+| Joints | Limits |
+|---|---|
+| Body servos (0–5), XM430-W350 | ±1 rad, 4 N·m, 4.82 rad/s |
+| Screw rotors (6–13) | 20.94 rad/s (200 rpm), 0.1 N·m — placeholder values, no motor model yet |
+
+Match joints by `name`, not by index: the order changes if the generator emits actuators in a different order. Which servo of a group is pitch and which is yaw depends on the `origin rpy` of the two revolute joints in the URDF and is not stated here.
