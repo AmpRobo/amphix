@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""Convert the asr_sdm URDF into an AmphiX (Stonefish) robot definition.
+
+Generates, from the expanded URDF and its binary STL visual meshes:
+  - <data_asr_sdm_dir>/meshes/*.obj           visual meshes (AmphiX reads only ASCII STL)
+  - <data_asr_sdm_dir>/meshes/physical/*.obj  low-poly physical meshes: the URDF
+    collision cylinders, or the convex hull where the URDF has no collision
+  - <out.scn>                                  the <robot> definition
+
+usage (from amphix_scenarios/):
+  xacro data/asr_sdm/urdf/asr_sdm_wrapper.urdf.xacro > /tmp/asr_sdm.urdf
+  python3 tools/asr_sdm_urdf2scn.py /tmp/asr_sdm.urdf data/asr_sdm/meshes data/asr_sdm scenarios/asr_sdm.scn
+"""
+import math
+import os
+import struct
+import sys
+import xml.etree.ElementTree as ET
+
+import numpy as np
+
+urdf_path, stl_dir, data_dir, out_path = sys.argv[1:5]
+MESH_REL = 'asr_sdm/meshes'  # relative to amphix_scenarios/data
+
+
+# ---------- STL (binary) -> OBJ ----------
+def stl_to_obj(src, dst):
+    with open(src, 'rb') as f:
+        f.read(80)
+        (n,) = struct.unpack('<I', f.read(4))
+        data = f.read(n * 50)
+    verts, vidx, normals, faces = [], {}, [], []
+    for i in range(n):
+        rec = struct.unpack_from('<12f', data, i * 50)
+        nx, ny, nz = rec[0:3]
+        tri = []
+        for k in range(3):
+            p = tuple(round(c, 7) for c in rec[3 + 3 * k: 6 + 3 * k])
+            if p not in vidx:
+                vidx[p] = len(verts)
+                verts.append(p)
+            tri.append(vidx[p] + 1)
+        a, b, c = (np.array(verts[t - 1]) for t in tri)
+        nrm = np.cross(b - a, c - a)
+        ln = np.linalg.norm(nrm)
+        if ln < 1e-15:
+            continue  # degenerate face
+        nrm = nrm / ln
+        normals.append(nrm)
+        faces.append((tri, len(normals)))
+    with open(dst, 'w') as f:
+        f.write(f'# converted from {os.path.basename(src)} (binary STL)\n')
+        for v in verts:
+            f.write('v %.7f %.7f %.7f\n' % v)
+        for nm in normals:
+            f.write('vn %.6f %.6f %.6f\n' % tuple(nm))
+        for tri, ni in faces:
+            f.write('f %d//%d %d//%d %d//%d\n' % (tri[0], ni, tri[1], ni, tri[2], ni))
+    v = np.array(verts)
+    return v.min(0), v.max(0), len(faces)
+
+
+VOLUMES = {}
+os.makedirs(os.path.join(data_dir, 'meshes', 'physical'), exist_ok=True)
+for fn in sorted(os.listdir(stl_dir)):
+    if fn.endswith('.stl'):
+        lo, hi, nf = stl_to_obj(os.path.join(stl_dir, fn),
+                                os.path.join(data_dir, 'meshes', fn[:-4] + '.obj'))
+        print(f'{fn}: {nf} faces, extent {np.round(hi - lo, 4)}')
+
+
+# ---------- low-poly physical meshes ----------
+def write_obj(path, verts, faces):
+    with open(path, 'w') as f:
+        f.write('# low-poly physical mesh for AmphiX (generated)\n')
+        for v in verts:
+            f.write('v %.7f %.7f %.7f\n' % tuple(v))
+        for a, b, c in faces:
+            f.write('f %d %d %d\n' % (a + 1, b + 1, c + 1))
+
+
+def cylinder_obj(path, radius, length, z_center, T=np.eye(4), n=24):
+    verts = []
+    for z in (z_center - length / 2, z_center + length / 2):
+        for k in range(n):
+            t = 2 * math.pi * k / n
+            verts.append((radius * math.cos(t), radius * math.sin(t), z))
+    verts += [(0, 0, z_center - length / 2), (0, 0, z_center + length / 2)]
+    verts = [tuple((T @ np.array([*v, 1.0]))[:3]) for v in verts]
+    cb, ct = 2 * n, 2 * n + 1
+    faces = []
+    for k in range(n):
+        k2 = (k + 1) % n
+        faces += [(k, k2, n + k2), (k, n + k2, n + k), (cb, k2, k), (ct, n + k, n + k2)]
+    write_obj(path, verts, faces)
+    return math.pi * radius ** 2 * length
+
+
+def hull_obj(path, obj_src):
+    from scipy.spatial import ConvexHull
+    pts = np.array([[float(c) for c in l.split()[1:4]]
+                    for l in open(obj_src) if l.startswith('v ')])
+    hull = ConvexHull(pts)
+    used = sorted(set(hull.simplices.ravel()))
+    remap = {o: i for i, o in enumerate(used)}
+    faces = []
+    centroid = pts[used].mean(0)
+    for s in hull.simplices:
+        a, b, c = pts[s]
+        if np.dot(np.cross(b - a, c - a), a - centroid) < 0:  # outward winding
+            s = s[[0, 2, 1]]
+        faces.append(tuple(remap[i] for i in s))
+    write_obj(path, pts[used], faces)
+    return hull.volume
+
+
+# ---------- transforms ----------
+def rpy_to_R(r, p, y):
+    cr, sr, cp, sp, cy, sy = map(lambda f: f, (math.cos(r), math.sin(r), math.cos(p),
+                                                math.sin(p), math.cos(y), math.sin(y)))
+    return np.array([[cy * cp, cy * sp * sr - sy * cr, cy * sp * cr + sy * sr],
+                     [sy * cp, sy * sp * sr + cy * cr, sy * sp * cr - cy * sr],
+                     [-sp, cp * sr, cp * cr]])
+
+
+def R_to_rpy(R):
+    p = math.asin(max(-1.0, min(1.0, -R[2, 0])))
+    if abs(math.cos(p)) > 1e-9:
+        r = math.atan2(R[2, 1], R[2, 2])
+        y = math.atan2(R[1, 0], R[0, 0])
+    else:
+        r = math.atan2(-R[1, 2], R[1, 1])
+        y = 0.0
+    return r, p, y
+
+
+def T_from(origin):
+    T = np.eye(4)
+    if origin is not None:
+        xyz = [float(v) for v in origin.get('xyz', '0 0 0').split()]
+        rpy = [float(v) for v in origin.get('rpy', '0 0 0').split()]
+        T[:3, :3] = rpy_to_R(*rpy)
+        T[:3, 3] = xyz
+    return T
+
+
+def fmt(v):
+    s = '%.9f' % v
+    s = s.rstrip('0').rstrip('.')
+    return '0.0' if s in ('-0', '0', '') else s
+
+
+def origin_attr(T):
+    r, p, y = R_to_rpy(T[:3, :3])
+    x = T[:3, 3]
+    return f'xyz="{fmt(x[0])} {fmt(x[1])} {fmt(x[2])}" rpy="{fmt(r)} {fmt(p)} {fmt(y)}"'
+
+
+# ---------- parse URDF ----------
+root = ET.parse(urdf_path).getroot()
+links = {l.get('name'): l for l in root.findall('link')}
+joints = root.findall('joint')
+
+# URDF: base -> base_link -> screwdrive_segment_0 (fixed, rotated). In Stonefish the
+# base link must carry geometry, so screwdrive_segment_0 is merged into base_link
+# and every transform hanging off it is pre-multiplied by T_merge.
+BASE = 'base_link'
+MERGED = 'screwdrive_segment_0'
+T_merge = None
+for j in joints:
+    if j.find('parent').get('link') == BASE and j.find('child').get('link') == MERGED:
+        T_merge = T_from(j.find('origin'))
+assert T_merge is not None
+
+
+def stonefish_name(link):
+    return BASE if link == MERGED else link
+
+
+def link_xml(urdf_name, sf_name, tag, indent):
+    L = links[urdf_name]
+    T_off = T_merge if urdf_name == MERGED else np.eye(4)
+    vis = L.find('visual')
+    mesh = os.path.basename(vis.find('geometry/mesh').get('filename'))[:-4] + '.obj'
+    T_vis = T_off @ T_from(vis.find('origin'))
+    inert = L.find('inertial')
+    mass = float(inert.find('mass').get('value'))
+    I = inert.find('inertia')
+    # AmphiX takes principal moments in a CG frame. A rotated CG frame on the base link
+    # rotates the whole robot when it is placed (Featherstone base = CG frame), so the
+    # CG frame is kept parallel to the link frame and the full inertia tensor is rotated
+    # into the link frame instead; only its diagonal is kept (off-diagonal terms here
+    # are below 1e-6 of the diagonal).
+    I_cg = np.array([[float(I.get('ixx')), float(I.get('ixy')), float(I.get('ixz'))],
+                     [float(I.get('ixy')), float(I.get('iyy')), float(I.get('iyz'))],
+                     [float(I.get('ixz')), float(I.get('iyz')), float(I.get('izz'))]])
+    T_cg = T_off @ T_from(inert.find('origin'))
+    R_cg = T_cg[:3, :3]
+    I_link = R_cg @ I_cg @ R_cg.T
+    Ixx, Iyy, Izz = np.diag(I_link)
+    T_cg = T_cg.copy()
+    T_cg[:3, :3] = np.eye(3)
+    # Physical mesh: the URDF collision cylinder if there is one, else the convex hull
+    # of the visual mesh (joint units, which have no collision in the URDF).
+    stem = 'base_link' if urdf_name == MERGED else mesh[:-4]  # base mesh is pre-transformed
+    phy_mesh = f'physical/{stem}.obj'
+    phy_path = os.path.join(data_dir, 'meshes', phy_mesh)
+    col = L.find('collision')
+    attrs = ''
+    if col is not None:
+        cyl = col.find('geometry/cylinder')
+        T_col = T_from(col.find('origin'))
+        # AmphiX places a robot by the base link's physical-mesh frame, so that frame
+        # must equal the link frame: bake any offset into the vertices instead.
+        vol = cylinder_obj(phy_path, float(cyl.get('radius')), float(cyl.get('length')), T_col[2, 3], T_off)
+        T_phy = np.eye(4)
+    else:
+        vol = hull_obj(phy_path, os.path.join(data_dir, 'meshes', mesh))
+        T_phy = T_vis
+        attrs += ' collisions="false"'
+    # Screw rotors are thin blades; their collision cylinder would hugely overstate
+    # displaced volume, so they get no buoyancy.
+    buoyant = 'false' if 'rotor' in urdf_name else 'true'
+    VOLUMES[urdf_name] = (mass, vol if buoyant == 'true' else 0.0)
+    i = indent
+    return (f'{i}<{tag} name="{sf_name}" type="model" physics="submerged" buoyant="{buoyant}"{attrs}>\n'
+            f'{i}\t<physical>\n'
+            f'{i}\t\t<mesh filename="{MESH_REL}/{phy_mesh}" scale="1.0"/>\n'
+            f'{i}\t\t<origin {origin_attr(T_phy)}/>\n'
+            f'{i}\t</physical>\n'
+            f'{i}\t<visual>\n'
+            f'{i}\t\t<mesh filename="{MESH_REL}/{mesh}" scale="1.0"/>\n'
+            f'{i}\t\t<origin {origin_attr(T_vis)}/>\n'
+            f'{i}\t</visual>\n'
+            f'{i}\t<material name="$(arg material)"/>\n'
+            f'{i}\t<look name="asr_sdm_gray"/>\n'
+            f'{i}\t<mass value="{fmt(mass)}"/>\n'
+            f'{i}\t<inertia xyz="{Ixx:.6e} {Iyy:.6e} {Izz:.6e}"/>\n'
+            f'{i}\t<cg {origin_attr(T_cg)}/>\n'
+            f'{i}</{tag}>\n')
+
+
+out = []
+w = out.append
+w('<?xml version="1.0"?>\n')
+w('<!-- asr_sdm screw-drive snake robot, generated from data/asr_sdm/urdf/asr_sdm_wrapper.urdf.xacro.\n')
+w('     Regenerate with tools/asr_sdm_urdf2scn.py; do not edit by hand.\n')
+w('     Include it from a scene and pass: vehicle_name, position, orientation, material.\n')
+w('     The model frame is the URDF base_link frame (+X forward, +Z up); use orientation\n')
+w('     "3.14159 0 0" to place it upright in the NED world. -->\n')
+w('<scenario>\n')
+w('\t<looks>\n\t\t<look name="asr_sdm_gray" rgb="0.678 0.710 0.741" roughness="0.4" metalness="0.5"/>\n\t</looks>\n\n')
+w('\t<robot name="$(arg vehicle_name)" fixed="false" self_collisions="false">\n')
+w(link_xml(MERGED, BASE, 'base_link', '\t\t'))
+w('\n')
+for name in links:
+    if name in (BASE, MERGED, 'base') or links[name].find('visual') is None:
+        continue
+    w(link_xml(name, name, 'link', '\t\t'))
+w('\n')
+
+servo_joints, rotor_joints = [], []
+for j in joints:
+    parent, child = j.find('parent').get('link'), j.find('child').get('link')
+    if child in (BASE, MERGED) or parent == 'base':
+        continue
+    jtype = j.get('type')
+    T = T_from(j.find('origin'))
+    if parent == MERGED:
+        T = T_merge @ T
+    name = j.get('name')
+    w(f'\t\t<joint name="{name}" type="{"fixed" if jtype == "fixed" else "revolute"}">\n')
+    w(f'\t\t\t<parent name="{stonefish_name(parent)}"/>\n')
+    w(f'\t\t\t<child name="{child}"/>\n')
+    w(f'\t\t\t<origin {origin_attr(T)}/>\n')
+    if jtype != 'fixed':
+        w(f'\t\t\t<axis xyz="{j.find("axis").get("xyz")}"/>\n')
+    if jtype == 'revolute':
+        lim = j.find('limit')
+        w(f'\t\t\t<limits min="{lim.get("lower")}" max="{lim.get("upper")}"/>\n')
+        servo_joints.append((name, lim))
+    elif jtype == 'continuous':
+        rotor_joints.append((name, j.find('limit')))
+    w('\t\t</joint>\n')
+w('\n')
+
+w('\t\t<!-- Body joints (Dynamixel XM430-W350), position-controlled. -->\n')
+for name, lim in servo_joints:
+    w(f'\t\t<actuator name="servo_{name}" type="servo">\n'
+      f'\t\t\t<joint name="{name}"/>\n'
+      f'\t\t\t<controller position_gain="1.0" velocity_gain="0.5" max_torque="{lim.get("effort")}" max_velocity="{lim.get("velocity")}"/>\n'
+      f'\t\t\t<initial position="0.0"/>\n'
+      f'\t\t</actuator>\n')
+w('\t\t<!-- Screw rotors, velocity-controlled (send JointState.velocity). -->\n')
+for name, lim in rotor_joints:
+    w(f'\t\t<actuator name="servo_{name}" type="servo">\n'
+      f'\t\t\t<joint name="{name}"/>\n'
+      f'\t\t\t<controller position_gain="1.0" velocity_gain="1.0" max_torque="{lim.get("effort")}" max_velocity="{lim.get("velocity")}"/>\n'
+      f'\t\t\t<initial position="0.0"/>\n'
+      f'\t\t</actuator>\n')
+w('\n')
+w('\t\t<sensor name="odometry" type="odometry" rate="100.0">\n'
+  '\t\t\t<link name="base_link"/>\n'
+  '\t\t\t<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>\n'
+  '\t\t\t<ros_publisher topic="/$(arg vehicle_name)/odometry"/>\n'
+  '\t\t</sensor>\n\n'
+  '\t\t<sensor name="imu" type="imu" rate="100.0">\n'
+  '\t\t\t<link name="base_link"/>\n'
+  '\t\t\t<origin rpy="0.0 0.0 0.0" xyz="0.0 0.0 0.0"/>\n'
+  '\t\t\t<noise angle="0.000001745" angular_velocity="0.00001745"/>\n'
+  '\t\t\t<ros_publisher topic="/$(arg vehicle_name)/imu"/>\n'
+  '\t\t</sensor>\n\n')
+w('\t\t<world_transform xyz="$(arg position)" rpy="$(arg orientation)"/>\n\n')
+w('\t\t<ros_subscriber servos="/$(arg vehicle_name)/servo_setpoints"/>\n')
+w('\t\t<ros_publisher servos="/$(arg vehicle_name)/joint_states"/>\n')
+w('\t</robot>\n</scenario>\n')
+
+with open(out_path, 'w') as f:
+    f.write(''.join(out))
+print(f'wrote {out_path}: {len(servo_joints)} body servos, {len(rotor_joints)} rotors')
+m = sum(v[0] for v in VOLUMES.values())
+b = sum(v[1] for v in VOLUMES.values()) * 1031.0
+print(f'total mass {m:.3f} kg, buoyancy (seawater) {b:.3f} kg')
