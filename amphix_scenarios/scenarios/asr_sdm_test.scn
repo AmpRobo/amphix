@@ -25,8 +25,7 @@
 		<look name="sand" rgb="0.76 0.70 0.50" roughness="0.9"/>
 	</looks>
 
-	<!-- No <ocean>: the robot runs on dry ground. In water the model is numerically
-	     unstable once its joints move (see README). -->
+	<!-- No <ocean>: the robot runs on dry ground. asr_sdm_water.scn is the same robot in water. -->
 	<static name="Ground" type="plane">
 		<material name="Rock"/>
 		<look name="sand"/>

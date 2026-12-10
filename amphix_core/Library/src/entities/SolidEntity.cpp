@@ -472,6 +472,22 @@ void SolidEntity::SetCgTransform(const Transform& trans)
     }
 }
 
+//Velocity of a multibody link's centre of gravity, in the world frame.
+//compTreeLinkVelocities() follows each link's parent chain; summing joints 0..index would
+//also add the motion of links on other branches (e.g. a sibling rotor) to this link.
+static void GetMultibodyLinkVelocity(const btMultiBodyLinkCollider* collider, Vector3& linVelocity, Vector3& angVelocity)
+{
+    const btMultiBody* multiBody = collider->m_multiBody;
+    int index = collider->m_link;
+    btAlignedObjectArray<btVector3> omega;
+    btAlignedObjectArray<btVector3> vel;
+    omega.resize(multiBody->getNumLinks() + 1);
+    vel.resize(multiBody->getNumLinks() + 1);
+    multiBody->compTreeLinkVelocities(&omega[0], &vel[0]); //Local frames, index 0 = base
+    angVelocity = multiBody->localDirToWorld(index, omega[index + 1]);
+    linVelocity = multiBody->localDirToWorld(index, vel[index + 1]);
+}
+
 Vector3 SolidEntity::GetLinearVelocity() const
 {
     if(rigidBody_ != nullptr)
@@ -480,43 +496,8 @@ Vector3 SolidEntity::GetLinearVelocity() const
     }
     else if(multibodyCollider_ != nullptr)
     {
-        //Get multibody and link id
-        btMultiBody* multiBody = multibodyCollider_->m_multiBody;
-        int index = multibodyCollider_->m_link;
-        
-        //Start with base velocity
-        Vector3 linVelocity = multiBody->getBaseVel(); //Global
-        Vector3 angVelocity = multiBody->getBaseOmega(); //Global
-        
-        if(index >= 0) //If collider is not base
-        {
-            for(int i = 0; i <= index; ++i) //Accumulate velocity resulting from joints
-            {
-                //Add velocity resulting from rotation of previous links
-                linVelocity += angVelocity.cross(multiBody->localDirToWorld(i, multiBody->getRVector(i)));
-                
-                if(multiBody->getLink(i).m_jointType == btMultibodyLink::ePrismatic) //Just add linear velocity
-                {
-                    Vector3 axis = multiBody->getLink(i).getAxisBottom(0); //Local axis
-                    Vector3 vel = multiBody->getJointVel(i) * axis; //Local velocity
-                    Vector3 gvel = multiBody->localDirToWorld(i, vel); //Global velocity
-                    linVelocity += gvel;
-                }
-                else if(multiBody->getLink(i).m_jointType == btMultibodyLink::eRevolute) //Add linear velocity due to rotation
-                {
-                    //Vector3 axis = multiBody->getLink(i).getAxisBottom(0); //Local linear motion
-                    //Vector3 vel = multiBody->getJointVel(i) * axis; //Local velocity
-                    
-                    Vector3 axis = multiBody->getLink(i).getAxisTop(0); //Axis of joint
-                    Vector3 aVel = multiBody->getJointVel(i) * axis;
-                    Vector3 vel = aVel.cross(multiBody->getLink(i).m_dVector); //Local velocity
-                    Vector3 gvel = multiBody->localDirToWorld(i, vel); //Global linear velocity
-                    linVelocity += gvel;
-                    angVelocity += multiBody->localDirToWorld(i, aVel); //Global angular velocity
-                }
-            }
-        }
-        
+        Vector3 linVelocity, angVelocity;
+        GetMultibodyLinkVelocity(multibodyCollider_.get(), linVelocity, angVelocity);
         return linVelocity;
     }
     else
@@ -531,25 +512,8 @@ Vector3 SolidEntity::GetAngularVelocity() const
     }
     else if(multibodyCollider_ != nullptr)
     {
-        //Get multibody and link id
-        btMultiBody* multiBody = multibodyCollider_->m_multiBody;
-        int index = multibodyCollider_->m_link;
-        
-        //Start with base velocity
-        Vector3 angVelocity = multiBody->getBaseOmega(); //Global
-        
-        if(index >= 0)
-        {
-            for(int i = 0; i <= index; ++i) //Accumulate velocity resulting from joints
-                if(multiBody->getLink(i).m_jointType == btMultibodyLink::eRevolute) //Only revolute joints can change angular velocity
-                {
-                    Vector3 axis = multiBody->getLink(i).getAxisTop(0); //Local axis
-                    Vector3 vel = multiBody->getJointVel(i) * axis; //Local velocity
-                    Vector3 gvel = multiBody->localDirToWorld(i, vel); //Global velocity
-                    angVelocity += gvel;
-                }
-        }
-        
+        Vector3 linVelocity, angVelocity;
+        GetMultibodyLinkVelocity(multibodyCollider_.get(), linVelocity, angVelocity);
         return angVelocity;
     }
     else
@@ -1666,8 +1630,8 @@ void SolidEntity::ComputeHydrodynamicForcesSurface(const HydrodynamicsSettings& 
             
             if(vc_n < -1e-12f) //If liquid is approaching the surface
             {
-                GLfloat vmag2 = glm::length2(vc);
-                glm::vec3 quadratic = vc * sqrtf(vmag2) * -vc_n * A;
+                //Form drag: |vc|^2 * projected area (A * -vc_n/|vc|), along vc
+                glm::vec3 quadratic = vc * -vc_n * A;
                 Fdq += quadratic;
                 Tdq += glm::cross(fc - p, quadratic);
             }
@@ -1774,8 +1738,8 @@ void SolidEntity::ComputeHydrodynamicForcesSubmerged(const Mesh* mesh, Ocean* oc
         
         if(vc_n < -1e-12f) //If liquid is approaching the surface
         {
-            GLfloat vmag2 = glm::length2(vc);
-            glm::vec3 quadratic = vc * sqrtf(vmag2) * -vc_n * A;
+            //Form drag: |vc|^2 * projected area (A * -vc_n/|vc|), along vc
+            glm::vec3 quadratic = vc * -vc_n * A;
             Fdq += quadratic;
             Tdq += glm::cross(fc - p, quadratic);
         }

@@ -4,6 +4,12 @@ Changelog
 
 The changelog of the library code is presented below. **Breaking changes** were marked with *italics*.
 
+Unreleased
+==========
+
+- Fixed the linear and angular velocity of Featherstone multibody links (``SolidEntity::GetLinearVelocity``/``GetAngularVelocity``): they summed the joint velocities of every link with a lower index instead of following the link's parent chain, so in branched robots the motion of one branch (e.g. a spinning rotor) was added to links on other branches. Hydrodynamic drag computed from these velocities pushed such robots around and made them diverge in water.
+- *Fixed the form (quadratic) drag of each mesh face to scale with the square of the relative fluid velocity; it scaled with its cube.* For speeds below 1 m/s form drag is now larger, above 1 m/s smaller. BlueROV2 surge speed changed by 3–8 %.
+
 1.6
 ===
 
